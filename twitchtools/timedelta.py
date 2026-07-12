@@ -94,3 +94,14 @@ def human_timedelta(dt: datetime.datetime, *, source: Optional[datetime.datetime
             return human_join(output, final='and') + suffix
         else:
             return ' '.join(output) + suffix
+        
+
+def seconds_to_timestamp(length: int) -> tuple[str, str]:
+    duration = datetime.timedelta(seconds=length)
+    days, seconds = duration.days, duration.seconds
+    hours = days * 24 + seconds // 3600
+    minutes = (seconds % 3600) // 60
+    seconds = seconds % 60
+    
+    return (f"{str(hours).zfill(2)}:{str(minutes).zfill(2)}:{str(seconds).zfill(2)}", f"{str(hours).zfill(2)}h{str(minutes).zfill(2)}m{str(seconds).zfill(2)}s")
+    # return f"{minutes}:{seconds}"

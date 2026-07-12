@@ -9,7 +9,7 @@ from disnake.utils import utcnow
 
 from twitchtools import (AlertOrigin, PartialUser, PartialYoutubeUser, Stream,
                          TitleEvent, User, YoutubeUser, YoutubeVideo,
-                         YoutubeVideoType, human_timedelta, Callback, YoutubeCallback)
+                         YoutubeVideoType, human_timedelta, seconds_to_timestamp, Callback, YoutubeCallback)
 from twitchtools.enums import ChannelCache, YoutubeChannelCache
 
 if TYPE_CHECKING:
@@ -165,6 +165,7 @@ class StreamStateManager(commands.Cog):
         live_channels, live_alerts = await self.send_live_alerts_and_channels(stream, embed, callback, channel_cache)
 
         # Finally, combine all data into channel cache, and update the file
+        time_int = int(time())
         channel_cache = {
             "alert_cooldown": int(time()),
             "user_login": stream.user.username,
@@ -172,10 +173,10 @@ class StreamStateManager(commands.Cog):
             "is_live": True,
             "live_channels": live_channels,
             "live_alerts": live_alerts,
-            "last_title_update": int(time()),
-            "last_game_update": int(time()),
-            "games": {stream.game_name: 0},
-            "titles": {stream.title: 0}
+            "last_title_update": time_int,
+            "last_game_update": time_int,
+            "games": [(stream.game, 0)],
+            "titles": [(stream.title, 0)]
         }
 
         # await write_channel_cache(channel_cache)
@@ -438,22 +439,25 @@ class StreamStateManager(commands.Cog):
 
                     # List the last 5 games played in the embed
                     if games := channel_cache.get("games", None): 
-                        games: dict[str, int]
+                        games: list[tuple[str, int]]
+                        self.bot.log.info("Games: ")
+                        self.bot.log.info(str(games))
                         if len(games) == 1:
                             past_games = f"Was streaming {extracted_game} for {human_timedelta(end_time, source=embed.timestamp, accuracy=2)}"
                         else:
-                            time_corrected_games = dict(games)
-                            time_corrected_games[list(time_corrected_games.keys())[-1]] += int(time()) - channel_cache.last_game_update
-
-                            length_filtered_games = {k: v for k, v in time_corrected_games.items() if v >= 300}
-                            sliced_filtered_games = {key: length_filtered_games[key] for key in list(length_filtered_games.keys())[-5:]}
+                            time_corrected_games = list(games)
+                            last_game = time_corrected_games.pop()
+                            time_corrected_games.append((last_game[0], int(time()) - channel_cache.last_game_update))
+                            sliced_games = time_corrected_games[:8]
                             past_games_list = []
-                            for game_name, length in sliced_filtered_games.items():
+                            for i, (game_name, length) in enumerate(sliced_games):
+                                # if i == len(sliced_games):
+                                #     length += int(time()) - channel_cache.last_game_update
                                 if length == 0:
                                     continue
                                 past_games_list.append(
                                     f"{game_name} for ~{human_timedelta(embed.timestamp+timedelta(seconds=length), source=embed.timestamp, accuracy=2)}")
-                            extra = " (5 most recent)" if len(games) > 5 else ""
+                            extra = " (8 most recent)" if len(games) > 8 else ""
                             past_games = f"Was streaming{extra}:" + "\n" + ',\n'.join(past_games_list)
                     else:
                         # Fallback
@@ -463,23 +467,35 @@ class StreamStateManager(commands.Cog):
                         
                     # Display the last 5 titles used that were used for more than 5 minutes
                     if titles := channel_cache.get("titles", None):
-                        titles: dict[str, int]
+                        titles: list[tuple[str, int]]
+                        self.bot.log.info("Titles: ")
+                        self.bot.log.info(str(titles))
                         if len(titles) == 1:
                             past_titles = ""
                         else:
-                            time_corrected_titles = dict(titles)
-                            time_corrected_titles[list(time_corrected_titles.keys())[-1]] += int(time()) - channel_cache.last_title_update
-                            length_filtered_titles = {k: v for k, v in time_corrected_titles.items() if v >= 300}
+                            time_corrected_titles = list(titles)
+                            last_title = time_corrected_titles.pop()
+                            time_corrected_titles.append((last_title[0], int(time()) - channel_cache.last_title_update))
+                            filtered_titles = [(title, length) for title, length in time_corrected_titles if length >= 300]
 
-                            sliced_filtered_titles = {key: length_filtered_titles[key] for key in list(length_filtered_titles.keys())[-5:]}
+                            timestamp_start_point = 0
                             past_titles_list = []
-                            for title, length in sliced_filtered_titles.items():
+                            for i, (title, length) in enumerate(filtered_titles[-8:]):
+                                # if i == len(filtered_titles[-8:]):
+                                #     length += int(time()) - channel_cache.last_title_update
                                 if length == 0:
                                     continue
-                                past_titles_list.append(
-                                    f"{title} for ~{human_timedelta(embed.timestamp+timedelta(seconds=length), source=embed.timestamp, accuracy=2)}")
-                            extra = " (5 most recent)" if len(games) > 5 else ""
-                            past_titles = f"\n\nOther titles{extra}:" + "\n" + ',\n'.join(past_titles_list)
+                                # past_titles_list.append(
+                                #     f"{title} for ~{human_timedelta(embed.timestamp+timedelta(seconds=length), source=embed.timestamp, accuracy=2)}")
+                                vod_time_marker_string, vod_time_marker = seconds_to_timestamp(timestamp_start_point)
+                                if vod:
+                                    past_titles_list.append(
+                                        f"[{vod_time_marker_string}]({vod.url}?t={vod_time_marker}) - {title}")
+                                else:
+                                    past_titles_list.append(f"{vod_time_marker_string} - {title}")
+                                timestamp_start_point += length
+                            extra = " (8 most recent)" if len(filtered_titles) > 8 else ""
+                            past_titles = f"\n\nAll titles{extra}:" + "\n" + ',\n'.join(past_titles_list)
                     else:
                         past_titles = ""
 
@@ -553,27 +569,45 @@ class StreamStateManager(commands.Cog):
 
         # Add new game to games list if applicable
         if channel_cache.get("games", None) and event.game != old_game:
-            # If the game was already in cache, remove it and add that time to the new time
-            old_time = channel_cache.games.get(event.game_name, 0)
-            if event.game_name in channel_cache.games.keys():
-                channel_cache.games.pop(event.game_name, None)
-            if channel_cache.games.get(old_game, None) != None:
-                channel_cache.games[old_game] = (
-                    int(time()) - channel_cache.last_game_update) + old_time
-            channel_cache.games[event.game_name] = old_time
+            if channel_cache.games[-1][0] == old_game:
+                channel_cache.games.pop()
+                channel_cache.games.append((old_game, int(time()) - channel_cache.last_game_update))
+            else:
+                self.bot.log.warning("Did not pop last game, didn't match")
+                self.bot.log.warning(channel_cache.games)
+            channel_cache.games.append((event.game, 0))
             channel_cache.last_game_update = int(time())
+
+            # # If the game was already in cache, remove it and add that time to the new time
+            # old_time = channel_cache.games.get(event.game_name, 0)
+            # if event.game_name in channel_cache.games.keys():
+            #     channel_cache.games.pop(event.game_name, None)
+            # if channel_cache.games.get(old_game, None) != None:
+            #     channel_cache.games[old_game] = (
+            #         int(time()) - channel_cache.last_game_update) + old_time
+            # channel_cache.games[event.game_name] = old_time
+            # channel_cache.last_game_update = int(time())
             should_write_to_db = True
 
         # Store titles in cache to be displayed once offline
         if channel_cache.get("titles", None) and event.title != old_title:
-            old_title_time = channel_cache.titles.get(event.title, 0)
-            if event.title in channel_cache.titles.keys():
-                channel_cache.titles.pop(event.title, None)
-            if channel_cache.titles.get(old_title, None) != None:
-                channel_cache.titles[old_title] = (
-                    int(time()) - channel_cache.last_title_update) + old_title_time
-            channel_cache.titles[event.title] = old_title_time
+            if channel_cache.titles[-1][0] == old_title:
+                channel_cache.titles.pop()
+                channel_cache.titles.append((old_title, int(time()) - channel_cache.last_title_update))
+            else:
+                self.bot.log.warning("Did not pop last title, didn't match")
+                self.bot.log.warning(channel_cache.titles)
+            channel_cache.titles.append((event.title, 0))
             channel_cache.last_title_update = int(time())
+
+            # old_title_time = channel_cache.titles.get(event.title, 0)
+            # if event.title in channel_cache.titles.keys():
+            #     channel_cache.titles.pop(event.title, None)
+            # if channel_cache.titles.get(old_title, None) != None:
+            #     channel_cache.titles[old_title] = (
+            #         int(time()) - channel_cache.last_title_update) + old_title_time
+            # channel_cache.titles[event.title] = old_title_time
+            # channel_cache.last_title_update = int(time())
             should_write_to_db = True
 
         if should_write_to_db:

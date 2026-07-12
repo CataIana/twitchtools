@@ -11,6 +11,6 @@ from .files import *
 from .ratelimit import Ratelimit
 from .stream import *
 from .subscription import *
-from .timedelta import human_timedelta
+from .timedelta import human_timedelta, seconds_to_timestamp
 from .user import *
 from .views import Confirm, TextPaginator, SortableTextPaginator

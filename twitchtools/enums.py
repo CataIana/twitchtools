@@ -346,8 +346,8 @@ class ChannelCache(Enum):
     live_alerts: dict[str, int]
     last_game_update: int
     last_title_update: int
-    games: dict[str, int]
-    titles: dict[str, int]
+    games: list[tuple[str, int]]
+    titles: list[tuple[str, int]]
     reusable_alerts: list[dict[str, int]]
 
 
