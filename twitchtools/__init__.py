@@ -8,7 +8,7 @@ from .custom_sync import _sync_application_commands
 from .enums import *
 from .exceptions import *
 from .files import *
-from .offline_text import GameUpdateEvent, TitleUpdateEvent
+from .offline_text import create_twitch_stream_offline_description, GameUpdateEvent, TitleUpdateEvent
 from .ratelimit import Ratelimit
 from .stream import *
 from .subscription import *
