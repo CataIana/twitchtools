@@ -9,7 +9,8 @@ from disnake.utils import utcnow
 
 from twitchtools import (AlertOrigin, PartialUser, PartialYoutubeUser, Stream,
                          TitleEvent, User, YoutubeUser, YoutubeVideo,
-                         YoutubeVideoType, human_timedelta, seconds_to_timestamp, Callback, YoutubeCallback)
+                         YoutubeVideoType, human_timedelta, seconds_to_timestamp,
+                         Callback, YoutubeCallback, GameUpdateEvent, TitleUpdateEvent)
 from twitchtools.enums import ChannelCache, YoutubeChannelCache
 
 if TYPE_CHECKING:
@@ -409,8 +410,9 @@ class StreamStateManager(commands.Cog):
                     continue
 
     async def set_twitch_alerts_offline(self, streamer: User, channel_cache: ChannelCache):
-        """Just like channels, iterate through the sent live alerts, and make them past tense."""
-        # Find a vod to make the embed link to
+        """Just like channels, iterate through the sent live alerts, make them past tense,
+            and list out various details such as the past titles/games, the stream length and when it ended."""
+        # Find a vod to make the embed link to, sometimes they may not exist, we will just leave the channel link if it doesn't
         vod = None
         if stream_id := channel_cache.get("stream_id", None):
             vod = await self.bot.tapi.get_video_from_stream_id(streamer, stream_id)
@@ -428,8 +430,7 @@ class StreamStateManager(commands.Cog):
                 # Replace the applicable strings with past tense phrasing
                 embed.set_author(name=f"{streamer.display_name} is now offline", url=embed.author.url, icon_url=embed.author.icon_url)
                 embed.url = vod.url if vod else embed.url
-                #embed.set_author(name=embed.author.name.replace("is now live on Twitch!", "was live on Twitch!"), url=embed.author.url)
-                split_description = embed.description.split('Streaming ', 1)
+                split_description = embed.description.split('Streaming ', 1) if embed.description else ['']
                 if len(split_description) > 1:
                     extracted_game = split_description[1].split('\n')[0]
                     if vod:  # Embed timestamp is the stream start time.
@@ -439,64 +440,94 @@ class StreamStateManager(commands.Cog):
                         start_time = embed.timestamp or message.edited_at or message.created_at
                         end_time = utcnow()
 
-                    # We are combining these arrays, but need to be able to tell if something is a title or a string,
-                    # so add a simple boolean. True if title, else False
-                    games: list[tuple[str, int, bool]]
-                    games = [(game_name, game_timestamp, False) for game_name, game_timestamp in channel_cache.get("games", [])]
-                    # last_game = games.pop()
-                    # games.append((last_game[0], int(end_time.timestamp()), False))
+                    games = [GameUpdateEvent(game_name, game_timestamp)
+                            for game_name, game_timestamp in channel_cache.get("games", [])]
 
-                    titles: list[tuple[str, int, bool]]
-                    titles = [(title, title_timestamp, True) for title, title_timestamp in channel_cache.get("titles", [])]
-                    # last_title = titles.pop()
-                    # titles.append((last_title[0], int(end_time.timestamp()), True))
+                    titles = [TitleUpdateEvent(title, title_timestamp)
+                            for title, title_timestamp in channel_cache.get("titles", [])]
 
                     stream_length = f"Stream Length: {human_timedelta(end_time, source=start_time, accuracy=2)}"
                     stream_ended_at = f"Ended at: <t:{int(end_time.timestamp())}:f>"
                     if len(games) == 1 and len(titles) == 1:
                         embed.description = f"Game streamed: {extracted_game}\n\n{stream_length}\n{stream_ended_at}"
                     else:
-                        # TODO: I'd like to pre-process the array and find the closest matching items rather than doing what I do now. Some stuff I wrote about it below
-                        # Iterage through each item and put its closest item in a lookup table
-                        # And in the lookup table if 2 items lookup to each other then it's a match?
-                        # Only need to find the opposite item backward and forward from the item we are looking at.
-                        # So would need a backward and forward iterator inside an iterator for the entire thing
                         final_embed_description: list[str] = []
-                        array_to_iterate = sorted(titles + games, key=lambda x: x[1])
+                        array_to_iterate = sorted(titles + games, key=lambda x: x.timestamp)
 
-                        easy_to_read_array = [(event_title, event_timestamp-array_to_iterate[0][1], event_type) for event_title, event_timestamp, event_type in array_to_iterate]
-                        print(easy_to_read_array)
+                        game_title_lookup_table: dict[Union[GameUpdateEvent, TitleUpdateEvent], Union[GameUpdateEvent, TitleUpdateEvent]] = {}
 
-                        already_used_indexes: list[int] = []
+                        for cur_item_index, cur_item in enumerate(array_to_iterate, 0):
+                            best_match = None
+
+                            # Find closest match behind our current item
+                            # Aiming to stop at start of array requires -1 value
+                            for item2_index in range(cur_item_index, -1, -1):
+                                item2 = array_to_iterate[item2_index]
+                                # Check if item is the opposite type and is closer than 5 minutes apart
+                                if type(item2) != type(cur_item):
+                                    if abs(cur_item.timestamp - item2.timestamp) <= 300:
+                                        best_match = item2
+                                        break
+
+                            # Find next matching item and check if closer than previous match with math so we actually get the closest item
+                            for item3_index in range(cur_item_index, len(array_to_iterate), 1):
+                                item3 = array_to_iterate[item3_index]
+                                # Check if opposite types
+                                if type(item3) != type(cur_item):
+                                    # If we don't have an existing match we can't do the comparasion
+                                    if best_match == None:
+                                        if abs(cur_item.timestamp - item3.timestamp) <= 300:
+                                            best_match = item3
+                                    else:
+                                        # Check if this item is closer than the current best match
+                                        if abs(item3.timestamp - cur_item.timestamp) < abs(best_match.timestamp - cur_item.timestamp):
+                                            # Ensure item is closer than 5 minutes apart
+                                            if abs(cur_item.timestamp - item3.timestamp) <= 300:
+                                                best_match = item3
+
+                            # Value will be None if we couldn't find any matches within 5 minutes of each other
+                            if best_match != None:
+                                game_title_lookup_table[cur_item] = best_match
+
+                        easy_to_read_array = [(event.name, event.timestamp-array_to_iterate[0].timestamp,
+                                            'title' if event.is_title else 'game') for event in array_to_iterate]
+                        self.bot.log.info(easy_to_read_array)
+
+                        for item, matched_item in game_title_lookup_table.items():
+                            if game_title_lookup_table[matched_item] == item:
+                                self.bot.log.info(
+                                    f"Matched \"{item.name}\" with \"{matched_item.name}\"")
+
+                        already_used_items: list[Union[GameUpdateEvent, TitleUpdateEvent]] = []
                         # Find a nearby title or game change to pair with the current line
-                        def get_nearby_game_or_title_change(timestamp_to_compare: int, is_title: bool) -> str:
-                            for func_index, (event_title, event_timestamp, is_title) in enumerate(array_to_iterate):
-                                if func_index in already_used_indexes:
-                                    self.bot.log.info(f"Skipping index {func_index} in func")
-                                    continue
-                                # print(f"{timestamp_to_compare} | {game} | {game_timestamp}")
-                                if abs(timestamp_to_compare - event_timestamp) <= 180:
-                                    self.bot.log.info(f"Matched index {func_index}")
-                                    already_used_indexes.append(func_index)
-                                    return f" and {'title' if is_title else 'game'} to **{event_title}**"
-                            self.bot.log.info("No matches :(")
+
+                        def get_nearby_game_or_title_change(event: Union[GameUpdateEvent, TitleUpdateEvent]) -> str:
+                            try:
+                                if game_title_lookup_table[game_title_lookup_table[event]] == event:
+                                    matched_event = game_title_lookup_table[event]
+                                    already_used_items.append(matched_event)
+                                    return f" and {'title' if matched_event.is_title else 'game'} to **{matched_event.name}**"
+                            # Before implementation of the 5 minute max match, lookup table would always have a match,
+                            # it doesn't always now, we can safetly ignore those
+                            except KeyError:
+                                pass
                             return ""
 
-                        timestamp_start_point = array_to_iterate[0][1]
-                        for index, event in enumerate(array_to_iterate):
-                            if index in already_used_indexes:
-                                self.bot.log.info(f"Skipping index {index}")
+                        timestamp_start_point = array_to_iterate[0].timestamp
+                        for event in array_to_iterate:
+                            if event in already_used_items:
                                 continue
-                            already_used_indexes.append(index)
-                            event_title, event_timestamp, is_title = event
-                            vod_time_marker_string, vod_time_marker = seconds_to_timestamp(event_timestamp-timestamp_start_point)
+                            already_used_items.append(event)
+                            vod_time_marker_string, vod_time_marker = seconds_to_timestamp(
+                                event.timestamp-timestamp_start_point)
                             if vod:
                                 vod_string = f"[{vod_time_marker_string}]({vod.url}?t={vod_time_marker})"
                             else:
                                 vod_string = f"{vod_time_marker_string}"
-                            self.bot.log.info(f"Getting compare with index {index}")
-                            nearby_game_or_title_change = get_nearby_game_or_title_change(event_timestamp, is_title)
-                            final_embed_description.append(f"{vod_string} \\|\\| Changed {'title' if is_title else 'game'} to **{event_title}**{nearby_game_or_title_change}")
+                            nearby_game_or_title_change = get_nearby_game_or_title_change(
+                                event)
+                            final_embed_description.append(
+                                f"{vod_string} \\|\\| Changed {'title' if event.is_title else 'game'} to **{event.name}**{nearby_game_or_title_change}")
 
                         final_embed_description.append("")
                         final_embed_description.append(stream_length)
