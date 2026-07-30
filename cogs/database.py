@@ -170,6 +170,11 @@ class DB(commands.Cog, name="Database Cog"):
         await self.check_connect()
         channel_cache = await self._db.ccache.find_one({"_id": str(broadcaster.id)})
         if channel_cache:
+            if channel_cache.get("last_update") and (not channel_cache.get("last_title_update") or channel_cache.get("last_game_update")):
+                self.bot.log.warning("Adjusting channel cache data for last update")
+                last_update = channel_cache.pop("last_update")
+                channel_cache["last_title_update"] = last_update
+                channel_cache["last_game_update"] = last_update
             return munchify(channel_cache)
         return munchify({})
 

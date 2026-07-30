@@ -175,8 +175,8 @@ class StreamStateManager(commands.Cog):
             "live_alerts": live_alerts,
             "last_title_update": time_int,
             "last_game_update": time_int,
-            "games": [(stream.game, 0)],
-            "titles": [(stream.title, 0)]
+            "games": [(stream.game, time_int)],
+            "titles": [(stream.title, time_int)]
         }
 
         # await write_channel_cache(channel_cache)
@@ -432,74 +432,76 @@ class StreamStateManager(commands.Cog):
                 split_description = embed.description.split('Streaming ', 1)
                 if len(split_description) > 1:
                     extracted_game = split_description[1].split('\n')[0]
-                    if vod:  # Embed timestamp is the stream start time. Could also use vod.created_at, but meh
-                        end_time = embed.timestamp + timedelta(seconds=vod.duration)
+                    if vod:  # Embed timestamp is the stream start time.
+                        start_time = vod.created_at
+                        end_time = vod.created_at + timedelta(seconds=vod.duration)
                     else:
+                        start_time = embed.timestamp or message.edited_at or message.created_at
                         end_time = utcnow()
 
-                    # List the last 5 games played in the embed
-                    if games := channel_cache.get("games", None): 
-                        games: list[tuple[str, int]]
-                        self.bot.log.info("Games: ")
-                        self.bot.log.info(str(games))
-                        if len(games) == 1:
-                            past_games = f"Was streaming {extracted_game} for {human_timedelta(end_time, source=embed.timestamp, accuracy=2)}"
-                        else:
-                            time_corrected_games = list(games)
-                            last_game = time_corrected_games.pop()
-                            time_corrected_games.append((last_game[0], int(time()) - channel_cache.last_game_update))
-                            sliced_games = time_corrected_games[:8]
-                            past_games_list = []
-                            for i, (game_name, length) in enumerate(sliced_games):
-                                # if i == len(sliced_games):
-                                #     length += int(time()) - channel_cache.last_game_update
-                                if length == 0:
-                                    continue
-                                past_games_list.append(
-                                    f"{game_name} for ~{human_timedelta(embed.timestamp+timedelta(seconds=length), source=embed.timestamp, accuracy=2)}")
-                            extra = " (8 most recent)" if len(games) > 8 else ""
-                            past_games = f"Was streaming{extra}:" + "\n" + ',\n'.join(past_games_list)
-                    else:
-                        # Fallback
-                        self.bot.log.warning(
-                            "Using fallback game extraction")
-                        past_games = f"Was streaming {extracted_game} for ~{human_timedelta(end_time, source=embed.timestamp, accuracy=2)}"
-                        
-                    # Display the last 5 titles used that were used for more than 5 minutes
-                    if titles := channel_cache.get("titles", None):
-                        titles: list[tuple[str, int]]
-                        self.bot.log.info("Titles: ")
-                        self.bot.log.info(str(titles))
-                        if len(titles) == 1:
-                            past_titles = ""
-                        else:
-                            time_corrected_titles = list(titles)
-                            last_title = time_corrected_titles.pop()
-                            time_corrected_titles.append((last_title[0], int(time()) - channel_cache.last_title_update))
-                            filtered_titles = [(title, length) for title, length in time_corrected_titles if length >= 300]
+                    # We are combining these arrays, but need to be able to tell if something is a title or a string,
+                    # so add a simple boolean. True if title, else False
+                    games: list[tuple[str, int, bool]]
+                    games = [(game_name, game_timestamp, False) for game_name, game_timestamp in channel_cache.get("games", [])]
+                    # last_game = games.pop()
+                    # games.append((last_game[0], int(end_time.timestamp()), False))
 
-                            timestamp_start_point = 0
-                            past_titles_list = []
-                            for i, (title, length) in enumerate(filtered_titles[-8:]):
-                                # if i == len(filtered_titles[-8:]):
-                                #     length += int(time()) - channel_cache.last_title_update
-                                if length == 0:
-                                    continue
-                                # past_titles_list.append(
-                                #     f"{title} for ~{human_timedelta(embed.timestamp+timedelta(seconds=length), source=embed.timestamp, accuracy=2)}")
-                                vod_time_marker_string, vod_time_marker = seconds_to_timestamp(timestamp_start_point)
-                                if vod:
-                                    past_titles_list.append(
-                                        f"[{vod_time_marker_string}]({vod.url}?t={vod_time_marker}) - {title}")
-                                else:
-                                    past_titles_list.append(f"{vod_time_marker_string} - {title}")
-                                timestamp_start_point += length
-                            extra = " (8 most recent)" if len(filtered_titles) > 8 else ""
-                            past_titles = f"\n\nAll titles{extra}:" + "\n" + ',\n'.join(past_titles_list)
-                    else:
-                        past_titles = ""
+                    titles: list[tuple[str, int, bool]]
+                    titles = [(title, title_timestamp, True) for title, title_timestamp in channel_cache.get("titles", [])]
+                    # last_title = titles.pop()
+                    # titles.append((last_title[0], int(end_time.timestamp()), True))
 
-                    embed.description = past_games + past_titles
+                    stream_length = f"Stream Length: {human_timedelta(end_time, source=start_time, accuracy=2)}"
+                    stream_ended_at = f"Ended at: <t:{int(end_time.timestamp())}:f>"
+                    if len(games) == 1 and len(titles) == 1:
+                        embed.description = f"Game streamed: {extracted_game}\n\n{stream_length}\n{stream_ended_at}"
+                    else:
+                        # TODO: I'd like to pre-process the array and find the closest matching items rather than doing what I do now. Some stuff I wrote about it below
+                        # Iterage through each item and put its closest item in a lookup table
+                        # And in the lookup table if 2 items lookup to each other then it's a match?
+                        # Only need to find the opposite item backward and forward from the item we are looking at.
+                        # So would need a backward and forward iterator inside an iterator for the entire thing
+                        final_embed_description: list[str] = []
+                        array_to_iterate = sorted(titles + games, key=lambda x: x[1])
+
+                        easy_to_read_array = [(event_title, event_timestamp-array_to_iterate[0][1], event_type) for event_title, event_timestamp, event_type in array_to_iterate]
+                        print(easy_to_read_array)
+
+                        already_used_indexes: list[int] = []
+                        # Find a nearby title or game change to pair with the current line
+                        def get_nearby_game_or_title_change(timestamp_to_compare: int, is_title: bool) -> str:
+                            for func_index, (event_title, event_timestamp, is_title) in enumerate(array_to_iterate):
+                                if func_index in already_used_indexes:
+                                    self.bot.log.info(f"Skipping index {func_index} in func")
+                                    continue
+                                # print(f"{timestamp_to_compare} | {game} | {game_timestamp}")
+                                if abs(timestamp_to_compare - event_timestamp) <= 180:
+                                    self.bot.log.info(f"Matched index {func_index}")
+                                    already_used_indexes.append(func_index)
+                                    return f" and {'title' if is_title else 'game'} to **{event_title}**"
+                            self.bot.log.info("No matches :(")
+                            return ""
+
+                        timestamp_start_point = array_to_iterate[0][1]
+                        for index, event in enumerate(array_to_iterate):
+                            if index in already_used_indexes:
+                                self.bot.log.info(f"Skipping index {index}")
+                                continue
+                            already_used_indexes.append(index)
+                            event_title, event_timestamp, is_title = event
+                            vod_time_marker_string, vod_time_marker = seconds_to_timestamp(event_timestamp-timestamp_start_point)
+                            if vod:
+                                vod_string = f"[{vod_time_marker_string}]({vod.url}?t={vod_time_marker})"
+                            else:
+                                vod_string = f"{vod_time_marker_string}"
+                            self.bot.log.info(f"Getting compare with index {index}")
+                            nearby_game_or_title_change = get_nearby_game_or_title_change(event_timestamp, is_title)
+                            final_embed_description.append(f"{vod_string} \\|\\| Changed {'title' if is_title else 'game'} to **{event_title}**{nearby_game_or_title_change}")
+
+                        final_embed_description.append("")
+                        final_embed_description.append(stream_length)
+                        final_embed_description.append(stream_ended_at)
+                        embed.description = '\n'.join(final_embed_description)
                     try:
                         await message.edit(content=f"{streamer.display_name} is now offline", embed=embed)
                     except disnake.Forbidden:
@@ -569,45 +571,30 @@ class StreamStateManager(commands.Cog):
 
         # Add new game to games list if applicable
         if channel_cache.get("games", None) and event.game != old_game:
-            if channel_cache.games[-1][0] == old_game:
-                channel_cache.games.pop()
-                channel_cache.games.append((old_game, int(time()) - channel_cache.last_game_update))
-            else:
-                self.bot.log.warning("Did not pop last game, didn't match")
-                self.bot.log.warning(channel_cache.games)
-            channel_cache.games.append((event.game, 0))
+            # We want when the value started existing, the below commented code sets it when it stopped existed, which isn't desirable for the current setup
+            # if channel_cache.games[-1][0] == old_game:
+            #     channel_cache.games.pop()
+            #     channel_cache.games.append((old_game, int(time())))
+            # else:
+            #     self.bot.log.warning("Did not pop last game, didn't match")
+            #     self.bot.log.warning(channel_cache.games)
+            channel_cache.games.append((event.game, int(time())))
             channel_cache.last_game_update = int(time())
 
-            # # If the game was already in cache, remove it and add that time to the new time
-            # old_time = channel_cache.games.get(event.game_name, 0)
-            # if event.game_name in channel_cache.games.keys():
-            #     channel_cache.games.pop(event.game_name, None)
-            # if channel_cache.games.get(old_game, None) != None:
-            #     channel_cache.games[old_game] = (
-            #         int(time()) - channel_cache.last_game_update) + old_time
-            # channel_cache.games[event.game_name] = old_time
-            # channel_cache.last_game_update = int(time())
             should_write_to_db = True
 
         # Store titles in cache to be displayed once offline
         if channel_cache.get("titles", None) and event.title != old_title:
-            if channel_cache.titles[-1][0] == old_title:
-                channel_cache.titles.pop()
-                channel_cache.titles.append((old_title, int(time()) - channel_cache.last_title_update))
-            else:
-                self.bot.log.warning("Did not pop last title, didn't match")
-                self.bot.log.warning(channel_cache.titles)
-            channel_cache.titles.append((event.title, 0))
+            # We want when the value started existing, the below commented code sets it when it stopped existed, which isn't desirable for the current setup
+            # if channel_cache.titles[-1][0] == old_title:
+            #     channel_cache.titles.pop()
+            #     channel_cache.titles.append((old_title, int(time()) ))
+            # else:
+            #     self.bot.log.warning("Did not pop last title, didn't match")
+            #     self.bot.log.warning(channel_cache.titles)
+            channel_cache.titles.append((event.title, int(time())))
             channel_cache.last_title_update = int(time())
 
-            # old_title_time = channel_cache.titles.get(event.title, 0)
-            # if event.title in channel_cache.titles.keys():
-            #     channel_cache.titles.pop(event.title, None)
-            # if channel_cache.titles.get(old_title, None) != None:
-            #     channel_cache.titles[old_title] = (
-            #         int(time()) - channel_cache.last_title_update) + old_title_time
-            # channel_cache.titles[event.title] = old_title_time
-            # channel_cache.last_title_update = int(time())
             should_write_to_db = True
 
         if should_write_to_db:
