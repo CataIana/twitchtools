@@ -8,7 +8,7 @@ from disnake.utils import utcnow
 
 from twitchtools import (AlertOrigin, PartialUser, PartialYoutubeUser, Stream,
                          TitleEvent, User, YoutubeUser, YoutubeVideo,
-                         YoutubeVideoType, human_timedelta, Callback, 
+                         YoutubeVideoType, human_timedelta, Callback,
                          YoutubeCallback, create_twitch_stream_offline_description)
 from twitchtools.enums import ChannelCache, YoutubeChannelCache
 
@@ -501,13 +501,6 @@ class StreamStateManager(commands.Cog):
 
         # Add new game to games list if applicable
         if channel_cache.get("games", None) and event.game != old_game:
-            # We want when the value started existing, the below commented code sets it when it stopped existed, which isn't desirable for the current setup
-            # if channel_cache.games[-1][0] == old_game:
-            #     channel_cache.games.pop()
-            #     channel_cache.games.append((old_game, int(time())))
-            # else:
-            #     self.bot.log.warning("Did not pop last game, didn't match")
-            #     self.bot.log.warning(channel_cache.games)
             channel_cache.games.append((event.game, int(time())))
             channel_cache.last_game_update = int(time())
 
@@ -515,13 +508,6 @@ class StreamStateManager(commands.Cog):
 
         # Store titles in cache to be displayed once offline
         if channel_cache.get("titles", None) and event.title != old_title:
-            # We want when the value started existing, the below commented code sets it when it stopped existed, which isn't desirable for the current setup
-            # if channel_cache.titles[-1][0] == old_title:
-            #     channel_cache.titles.pop()
-            #     channel_cache.titles.append((old_title, int(time()) ))
-            # else:
-            #     self.bot.log.warning("Did not pop last title, didn't match")
-            #     self.bot.log.warning(channel_cache.titles)
             channel_cache.titles.append((event.title, int(time())))
             channel_cache.last_title_update = int(time())
 
