@@ -3,10 +3,12 @@ from typing import TYPE_CHECKING
 from disnake.ext import commands, tasks
 
 from twitchtools import (AlertOrigin, ApplicationCustomContext, Callback,
-                         PartialUser, PartialYoutubeUser, YoutubeCallback,
+                         KickCallback, PartialKickUser, PartialUser,
+                         PartialYoutubeUser, YoutubeCallback,
                          has_manage_permissions)
 from twitchtools.exceptions import (VideoNotFound, VideoNotStream,
                                     VideoStreamEnded)
+from twitchtools.youtube_cache import get_youtube_stream_states
 
 if TYPE_CHECKING:
     from twitchtools import TwitchCallBackBot
@@ -18,10 +20,12 @@ class Catchup(commands.Cog):
         super().__init__()
         self.twitch_backup_checks.start()
         self.youtube_backup_checks.start()
+        self.kick_backup_checks.start()
 
     def cog_unload(self):
         self.twitch_backup_checks.cancel()
         self.youtube_backup_checks.cancel()
+        self.kick_backup_checks.cancel()
 
     @tasks.loop(seconds=120)
     async def twitch_backup_checks(self):
@@ -34,6 +38,11 @@ class Catchup(commands.Cog):
         await self.youtube_catchup()
         self.bot.log.debug("Ran youtube catchup")
 
+    @tasks.loop(seconds=120)
+    async def kick_backup_checks(self):
+        await self.kick_catchup()
+        self.bot.log.debug("Ran Kick catchup")
+
     @commands.slash_command()
     async def catchup(self, ctx: ApplicationCustomContext):
         pass
@@ -45,6 +54,7 @@ class Catchup(commands.Cog):
         await ctx.response.defer(ephemeral=True)
         await self.twitch_catchup()
         await self.youtube_catchup()
+        await self.kick_catchup()
         self.bot.log.info("Finished manual catchup")
         await ctx.send(f"{self.bot.emotes.success} Finished catchup!", ephemeral=True)
     
@@ -58,6 +68,15 @@ class Catchup(commands.Cog):
         
         youtube_filtered_callbacks = {s: c for s, c in (await self.bot.db.get_all_yt_callbacks()).items() if str(ctx.guild.id) in c.alert_roles.keys()}
         await self.youtube_catchup(youtube_filtered_callbacks)
+
+        kick_filtered_callbacks = {
+            streamer_id: callback
+            for streamer_id, callback in (
+                await self.bot.db.get_all_kick_callbacks()
+            ).items()
+            if str(ctx.guild.id) in callback.alert_roles
+        }
+        await self.kick_catchup(kick_filtered_callbacks)
         self.bot.log.info(f"Finished manual server catchup for {ctx.guild.name}")
         await ctx.send(f"{self.bot.emotes.success} Finished server catchup!", ephemeral=True)
 
@@ -97,54 +116,111 @@ class Catchup(commands.Cog):
         # Get all caches, saves multiple DB calls for same data
         caches = {c: await self.bot.db.get_yt_channel_cache(c) for c in callbacks.keys()}
 
-        # Offline -> online handling
-
-        # Filter live channels out
-        non_live_channels = [c for c in callbacks.keys(
-        ) if not caches[c].get("is_live", False)]
-        # Fetch recent video IDs from each channel. No API cost. Only check non live channels. Returns dict[channel, list[video_id]]
-        recent_vids = await self.bot.yapi.get_recent_video_ids(non_live_channels)
+        # Fetch recent videos for every channel, including channels that already
+        # have a live stream. YouTube permits multiple concurrent broadcasts.
+        recent_vids = await self.bot.yapi.get_recent_video_ids(
+            list(callbacks.keys())
+        )
         self.bot.log.debug(f"Recent Video IDs for Channels: {recent_vids}")
-        # Returns dict containing each channel as key and video id as value. Return empty dict if none
-        new_live_channels = await self.bot.yapi.are_videos_live(recent_vids)
-        self.bot.log.debug(f"New Live Channels: {new_live_channels}")
+        live_streams = await self.bot.yapi.are_videos_live(recent_vids)
+        self.bot.log.debug(f"Live Youtube Streams: {live_streams}")
 
-        # Online -> offline handling
-
-        # Fetch all channels that are live. Returns list of video_ids that have ended
+        cached_streams = {
+            channel: get_youtube_stream_states(cache)
+            for channel, cache in caches.items()
+        }
         live_videos_cached = [
-            caches[c].video_id for c in callbacks.keys() if caches[c].get("is_live", False)]
+            video_id
+            for streams in cached_streams.values()
+            for video_id in streams.keys()
+        ]
         ended_videos = await self.bot.yapi.have_videos_ended(live_videos_cached)
 
-        # Iterate through all callbacks and update all streamers
+        # Update every cached stream and enqueue every newly discovered stream.
         for channel, callback_info in callbacks.items():
-            # If channel is live, check cached video to see if finished
-            if channel not in non_live_channels:
-                if caches[channel].video_id in ended_videos:
-                    channel.origin = AlertOrigin.catchup
-                    self.bot.queue.put_nowait(channel)
-                else:
-                    # Video requested here purely for title updates
-                    try:
-                        video = await self.bot.yapi.get_stream(caches[channel].video_id, origin=AlertOrigin.catchup)
-                    except (VideoNotFound, VideoNotStream, VideoStreamEnded):
-                        continue
-                    self.bot.queue.put_nowait(video)
+            channel_cached_streams = cached_streams[channel]
+
+            for video_id in list(channel_cached_streams.keys()):
+                if video_id in ended_videos:
+                    self.bot.queue.put_nowait(
+                        PartialYoutubeUser(
+                            channel.id,
+                            channel.display_name,
+                            origin=AlertOrigin.catchup,
+                            video_id=video_id,
+                        )
+                    )
+                    continue
+
+                try:
+                    video = await self.bot.yapi.get_stream(
+                        video_id, origin=AlertOrigin.catchup
+                    )
+                except (VideoNotFound, VideoNotStream, VideoStreamEnded):
+                    self.bot.queue.put_nowait(
+                        PartialYoutubeUser(
+                            channel.id,
+                            channel.display_name,
+                            origin=AlertOrigin.catchup,
+                            video_id=video_id,
+                        )
+                    )
+                    continue
+                self.bot.queue.put_nowait(video)
+
+            new_video_ids = [
+                video_id
+                for video_id in live_streams.get(channel, [])
+                if video_id not in channel_cached_streams
+            ]
+            for video_id in new_video_ids:
+                try:
+                    video = await self.bot.yapi.get_stream(
+                        video_id, origin=AlertOrigin.catchup
+                    )
+                except (VideoNotFound, VideoNotStream, VideoStreamEnded):
+                    continue
+
+                if callback_info.display_name != video.user.display_name:
+                    callback_info.display_name = video.user.display_name
+                    await self.bot.db.write_yt_callback(
+                        video.user, callback_info
+                    )
+                self.bot.queue.put_nowait(video)
+
+    async def kick_catchup(self, callbacks: dict[str, KickCallback] = None):
+        await self.bot.wait_until_ready()
+        await self.bot.wait_until_db_ready()
+        if callbacks is None:
+            callbacks = await self.bot.db.get_all_kick_callbacks()
+        if not callbacks:
+            return
+
+        streams = await self.bot.kapi.get_streams(
+            list(callbacks.keys()), origin=AlertOrigin.catchup
+        )
+        streams_by_user_id = {str(stream.user.id): stream for stream in streams}
+
+        for user_id, callback in callbacks.items():
+            stream = streams_by_user_id.get(str(user_id))
+            if stream is not None:
+                if (
+                    callback.display_name != stream.user.display_name
+                    or callback.get("slug") != stream.user.slug
+                ):
+                    callback.display_name = stream.user.display_name
+                    callback.slug = stream.user.slug
+                    await self.bot.db.write_kick_callback(stream.user, callback)
+                self.bot.queue.put_nowait(stream)
             else:
-                # Otherwise, check if channel is live, and fetch video that is live
-                if video_id := new_live_channels.get(channel, None):
-                    try:
-                        video = await self.bot.yapi.get_stream(video_id, origin=AlertOrigin.catchup)
-                    except (VideoNotFound, VideoNotStream, VideoStreamEnded):
-                        continue
-                    # Update display name if needed
-                    if callback_info.display_name != video.user.display_name:
-                        callback_info.display_name = video.user.display_name
-                        await self.bot.db.write_yt_callback(video.user, callback_info)
-                    self.bot.queue.put_nowait(video)
-                else:
-                    channel.origin = AlertOrigin.catchup
-                    self.bot.queue.put_nowait(channel)
+                self.bot.queue.put_nowait(
+                    PartialKickUser(
+                        user_id,
+                        callback.slug,
+                        callback.display_name,
+                        origin=AlertOrigin.catchup,
+                    )
+                )
 
 
 def setup(bot):

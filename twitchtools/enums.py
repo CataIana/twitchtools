@@ -295,6 +295,7 @@ class CallbackAlertInfo(Enum):
     notif_channel_id: int
     custom_message: Optional[str]
     title_match_phrase: Optional[str]
+    title_match_phrase_neg: Optional[str]
 
 
 class Callback(Enum):
@@ -315,6 +316,7 @@ class YoutubeCallbackAlertInfo(Enum):
     custom_message: Optional[str]
     enable_premieres: str
     title_match_phrase: Optional[str]
+    title_match_phrase_neg: Optional[str]
 
 
 class YoutubeCallback(Enum):
@@ -323,8 +325,16 @@ class YoutubeCallback(Enum):
     secret: str
     alert_roles: dict[str, YoutubeCallbackAlertInfo]
     uploads_playlist_id: str
-    subscription_id: str
+    subscription_id: Optional[str]
     expiry_time: int
+
+
+class KickCallback(Enum):
+    _id: str
+    display_name: str
+    slug: str
+    alert_roles: dict[str, CallbackAlertInfo]
+    subscription_id: Optional[str]
 
 
 class TitleCallbackAlertInfo(Enum):
@@ -356,11 +366,20 @@ class ChannelCache(Enum):
 class YoutubeChannelCache(Enum):
     alert_cooldown: int
     channel_id: str
-    video_id: int
+    is_live: bool
+    reusable_alerts: list[dict[str, int]]
+    streams: dict[str, dict]
+
+
+class KickChannelCache(Enum):
+    alert_cooldown: int
+    slug: str
+    stream_id: str
     is_live: bool
     live_channels: list[int]
     live_alerts: dict[str, int]
     last_update: int
+    games: dict[str, int]
     reusable_alerts: list[dict[str, int]]
     triggered_guilds: list[str]
 
@@ -390,3 +409,4 @@ class YoutubeVideoType(Enum):
 class PlatformChoice(str, Enum):
     Youtube = "youtube"
     Twitch = "twitch"
+    Kick = "kick"

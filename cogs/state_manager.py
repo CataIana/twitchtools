@@ -15,16 +15,26 @@ from dateutil import parser, tz
 from disnake.ext import commands
 from disnake.utils import utcnow
 
-from twitchtools import (AlertOrigin, PartialUser, PartialYoutubeUser, Stream,
-                         TitleEvent, User, YoutubeUser, YoutubeVideo,
-                         YoutubeVideoType, human_timedelta, Callback, YoutubeCallback)
-from twitchtools.enums import ChannelCache, YoutubeChannelCache
+from twitchtools import (AlertOrigin, Callback, KickCallback, KickStream,
+                         KickUser, PartialKickUser, PartialUser,
+                         PartialYoutubeUser, Stream, TitleEvent, User,
+                         YoutubeCallback, YoutubeUser, YoutubeVideo,
+                         YoutubeVideoType, human_timedelta)
+from twitchtools.enums import (ChannelCache, KickChannelCache,
+                               YoutubeChannelCache)
+from twitchtools.youtube_cache import (get_youtube_stream_states,
+                                       sync_youtube_channel_cache)
 
 if TYPE_CHECKING:
     from main import TwitchCallBackBot
 
 TWITCH_PURPLE = 9520895  # Hex #9146FF
 YOUTUBE_RED = 16711680  # Hex FF0000
+KICK_GREEN = 5504024  # Hex #53FC18
+LEFT_TO_RIGHT_MARK = "\u200e"
+LTR_ISOLATE = "\u2066"
+FIRST_STRONG_ISOLATE = "\u2068"
+POP_DIRECTIONAL_ISOLATE = "\u2069"
 
 
 class StreamStateManager(commands.Cog):
@@ -32,7 +42,7 @@ class StreamStateManager(commands.Cog):
         self.bot: TwitchCallBackBot = bot
         super().__init__()
         self.ignore_cooldowns: bool = False  # Used for debugging/development
-        self.footer_msg: str = "POGGIES"
+        self.footer_msg: str = "LIVE"
 
     async def on_title_change(self, event: TitleEvent):
         await self.bot.wait_until_ready()
@@ -67,12 +77,18 @@ class StreamStateManager(commands.Cog):
         embed = disnake.Embed(
             url=f"https://twitch.tv/{event.broadcaster.username}", colour=TWITCH_PURPLE, timestamp=utcnow())
         if event.title != old_title:
-            embed.add_field(name="Old Title", value=old_title, inline=True)
-            embed.add_field(name="New Title", value=event.title, inline=True)
+            embed.add_field(name="Old Title", value=self.isolate_bidi_text(
+                old_title), inline=True)
+            embed.add_field(name="New Title", value=self.isolate_bidi_text(
+                event.title), inline=True)
         if event.game != old_game:
-            embed.add_field(name="Old Game", value=old_game, inline=True)
-            embed.add_field(name="New Game", value=event.game, inline=True)
-        embed.set_author(name=f"{event.broadcaster.display_name} updated their {' and '.join(updated)}!",
+            embed.add_field(name="Old Game", value=self.isolate_bidi_text(
+                old_game), inline=True)
+            embed.add_field(name="New Game", value=self.isolate_bidi_text(
+                event.game), inline=True)
+        embed.set_author(name=self.isolate_ltr_text(
+            f"{self.isolate_bidi_text(event.broadcaster.display_name)} "
+            f"updated their {' and '.join(updated)}!"),
                          url=f"https://twitch.tv/{event.broadcaster.username}", icon_url=user.avatar)
         embed.set_footer(text=self.footer_msg)
 
@@ -136,22 +152,74 @@ class StreamStateManager(commands.Cog):
             return
         if not self.is_live(channel_cache):
             return
+
+        streams = get_youtube_stream_states(channel_cache)
+        requested_video_id = getattr(channel, "video_id", None)
+        if requested_video_id is not None:
+            video_ids = (
+                [requested_video_id] if requested_video_id in streams else []
+            )
+        else:
+            # Backwards compatibility for an offline event without a video ID.
+            video_ids = list(streams.keys())
+
+        remaining_streams = {
+            video_id: stream_state
+            for video_id, stream_state in streams.items()
+            if video_id not in video_ids
+        }
+        active_channel_ids = {
+            channel_id
+            for stream_state in remaining_streams.values()
+            for channel_id in stream_state.get("live_channels", [])
+        }
+
+        for video_id in video_ids:
+            stream_state = streams[video_id]
+            self.bot.log.info(
+                f"[Youtube]{self.is_catchup(channel)} "
+                f"{channel.display_name} ({video_id}) => OFFLINE"
+            )
+            await self.set_channels_offline(
+                callback, stream_state, active_channel_ids
+            )
+            await self.set_youtube_alerts_offline(
+                channel, callback, stream_state
+            )
+            streams.pop(video_id, None)
+
+        sync_youtube_channel_cache(channel_cache, streams)
+        await self.bot.db.write_yt_channel_cache(channel, channel_cache)
+
+    async def on_kick_streamer_offline(
+        self, channel: Union[KickUser, PartialKickUser]
+    ):
+        await self.bot.wait_until_ready()
+        await self.bot.wait_until_db_ready()
+        channel_cache = await self.bot.db.get_kick_channel_cache(channel)
+        callback = await self.bot.db.get_kick_callback(channel)
+        if not callback or not self.is_live(channel_cache):
+            return
+
         self.bot.log.info(
-            f"[Youtube]{self.is_catchup(channel)} {channel.display_name} => OFFLINE")
+            f"[Kick]{self.is_catchup(channel)} "
+            f"{channel.display_name} => OFFLINE"
+        )
         await self.set_channels_offline(callback, channel_cache)
-        await self.set_youtube_alerts_offline(channel, callback, channel_cache)
+        await self.set_kick_alerts_offline(channel, callback, channel_cache)
 
         channel_cache.pop("live_channels", None)
         if channel_cache.get("live_alerts", []) != []:
             channel_cache.reusable_alerts = channel_cache.live_alerts
         channel_cache.pop("live_alerts", None)
-        channel_cache.pop("video_id", None)
+        channel_cache.pop("stream_id", None)
         channel_cache.is_live = False
+        channel_cache.pop("games", None)
         channel_cache.pop("last_update", None)
         channel_cache.pop("triggered_guilds", None)
-
-        # Update cache
-        await self.bot.db.write_yt_channel_cache(channel, channel_cache)
+        channel_cache.pop("title", None)
+        channel_cache.pop("game", None)
+        await self.bot.db.write_kick_channel_cache(channel, channel_cache)
 
     async def on_streamer_online(self, stream: Stream):
         await self.bot.wait_until_ready()
@@ -159,13 +227,17 @@ class StreamStateManager(commands.Cog):
 
         channel_cache = await self.bot.db.get_channel_cache(stream.user)
         callback = await self.bot.db.get_callback(stream.user)
+        if not callback:
+            return
         on_cooldown = self.on_cooldown(channel_cache.get("alert_cooldown", 0))
 
         # Do not re-run this function is the streamer is already live
         if self.is_live(channel_cache):
             if stream.origin == AlertOrigin.callback:
                 self.bot.log.info(
-                    f"[Twitch] Callback received for {stream.user.display_name} while live, ignoring")
+                    f"[Twitch] Callback received for "
+                    f"{stream.user.display_name} while live, checking "
+                    "pending title-filtered alerts")
             elif stream.origin == AlertOrigin.catchup:
                 await self.viewer_count_milestones(stream, callback, channel_cache)
             # Remove this return so that title phrase matching can run
@@ -230,19 +302,25 @@ class StreamStateManager(commands.Cog):
 
         channel_cache = await self.bot.db.get_yt_channel_cache(video.channel)
         callback = await self.bot.db.get_yt_callback(video.channel)
-        on_cooldown = self.on_cooldown(channel_cache.get("alert_cooldown", 0))
+        streams = get_youtube_stream_states(channel_cache)
+        stream_cache = streams.get(video.id)
 
-        # Update title details if streamer is already live
-        if self.is_live(channel_cache):
+        # Repeated notifications are ignored per video, not per channel. A
+        # different video on the same channel is a separate live alert.
+        if stream_cache is not None:
             if video.origin == AlertOrigin.catchup:
-                await self.update_youtube_title(video, channel_cache)
+                await self.update_youtube_title(video, stream_cache)
             elif video.origin == AlertOrigin.callback:
-                self.bot.log.info(f"[Youtube] Callback received for {video.user.display_name} while live, ignoring")
+                self.bot.log.info(
+                    f"[Youtube] Callback received for "
+                    f"{video.user.display_name} video {video.id} while live, "
+                    "ignoring"
+                )
+            sync_youtube_channel_cache(channel_cache, streams)
+            await self.bot.db.write_yt_channel_cache(
+                video.channel, channel_cache
+            )
             return
-
-        if on_cooldown:  # There is a 10 minute cooldown between alerts, but live channels will still be created
-            self.bot.log.info(
-                f"[Youtube] Notification cooldown active for {video.user.display_name}, restoring old channels/messages")
 
         self.bot.log.info(
             f"[Youtube{' Premiere' if video.type == YoutubeVideoType.premiere else ' Stream'}]{self.is_catchup(video)} {video.user.display_name} => ONLINE")
@@ -256,46 +334,184 @@ class StreamStateManager(commands.Cog):
         video.user = await self.bot.yapi.get_user(video.user)
         embed = self.get_stream_embed(video)
 
-        live_channels, live_alerts, triggered_guilds = await self.send_live_alerts_and_channels(video, embed, callback, channel_cache)
+        live_channels, live_alerts, triggered_guilds = await self.send_live_alerts_and_channels(
+            video, embed, callback, {}
+        )
 
-        if not channel_cache.get("is_live", False):
-            # Finally, combine all data into channel cache, and update the file
+        streams[video.id] = {
+            "video_id": video.id,
+            "title": video.title,
+            "alert_cooldown": int(time()),
+            "live_channels": live_channels,
+            "live_alerts": live_alerts,
+            "last_update": int(time()),
+            "triggered_guilds": triggered_guilds,
+        }
+        channel_cache["channel_id"] = video.channel.id
+        sync_youtube_channel_cache(channel_cache, streams)
+        await self.bot.db.write_yt_channel_cache(video.user, channel_cache)
+
+    async def on_kick_streamer_online(self, stream: KickStream):
+        await self.bot.wait_until_ready()
+        await self.bot.wait_until_db_ready()
+
+        channel_cache = await self.bot.db.get_kick_channel_cache(stream.user)
+        callback = await self.bot.db.get_kick_callback(stream.user)
+        if not callback:
+            return
+
+        if (
+            self.is_live(channel_cache)
+            and channel_cache.get("stream_id") != stream.stream_id
+        ):
+            # An offline transition was missed and a new broadcast has begun.
+            await self.on_kick_streamer_offline(
+                PartialKickUser(
+                    stream.user.id,
+                    stream.user.slug,
+                    stream.user.display_name,
+                    stream.user.profile_picture,
+                    origin=stream.origin,
+                )
+            )
+            channel_cache = await self.bot.db.get_kick_channel_cache(stream.user)
+
+        was_live = self.is_live(channel_cache)
+        on_cooldown = self.on_cooldown(channel_cache.get("alert_cooldown", 0))
+
+        if was_live:
+            metadata_changed = (
+                channel_cache.get("title") != stream.title
+                or channel_cache.get("game") != stream.game_name
+            )
+            if metadata_changed:
+                old_game = channel_cache.get("game")
+                if old_game and channel_cache.get("games") is not None:
+                    channel_cache.games[old_game] = (
+                        channel_cache.games.get(old_game, 0)
+                        + int(time())
+                        - channel_cache.get("last_update", int(time()))
+                    )
+                    channel_cache.games.setdefault(stream.game_name, 0)
+                    channel_cache.last_update = int(time())
+                channel_cache.title = stream.title
+                channel_cache.game = stream.game_name
+                await self.update_alert_messages(
+                    channel_cache, self.get_stream_embed(stream)
+                )
+            if stream.origin == AlertOrigin.callback:
+                self.bot.log.info(
+                    f"[Kick] Callback received for {stream.user.display_name} "
+                    "while live, checking pending title-filtered alerts"
+                )
+        else:
+            if on_cooldown:
+                self.bot.log.info(
+                    f"[Kick] Notification cooldown active for "
+                    f"{stream.user.display_name}, restoring old channels/messages"
+                )
+            self.bot.log.info(
+                f"[Kick]{self.is_catchup(stream)} "
+                f"{stream.user.display_name} => ONLINE"
+            )
+
+        pending_guilds = [
+            guild_id
+            for guild_id in callback.alert_roles
+            if guild_id not in channel_cache.get("triggered_guilds", [])
+        ]
+        if not pending_guilds:
+            if was_live:
+                await self.bot.db.write_kick_channel_cache(
+                    stream.user, channel_cache
+                )
+            return
+
+        if (
+            callback.display_name != stream.user.display_name
+            or callback.get("slug") != stream.user.slug
+        ):
+            callback.display_name = stream.user.display_name
+            callback.slug = stream.user.slug
+            await self.bot.db.write_kick_callback(stream.user, callback)
+
+        embed = self.get_stream_embed(stream)
+        live_channels, live_alerts, triggered_guilds = (
+            await self.send_live_alerts_and_channels(
+                stream, embed, callback, channel_cache
+            )
+        )
+
+        if not was_live:
             channel_cache = {
                 "alert_cooldown": int(time()),
-                "channel_id": video.channel.id,
-                "video_id": video.id,
+                "slug": stream.user.slug,
+                "stream_id": stream.stream_id,
                 "is_live": True,
                 "live_channels": live_channels,
                 "live_alerts": live_alerts,
                 "last_update": int(time()),
-                "triggered_guilds": triggered_guilds
+                "games": {stream.game_name: 0},
+                "title": stream.title,
+                "game": stream.game_name,
+                "triggered_guilds": triggered_guilds,
             }
         else:
             channel_cache["triggered_guilds"] = list(
-                set(triggered_guilds + channel_cache["triggered_guilds"]))
+                set(triggered_guilds + channel_cache.get("triggered_guilds", []))
+            )
             channel_cache["live_channels"] = list(
-                set(live_channels + channel_cache["live_channels"]))
-            msgs = [a["message"] for a in channel_cache["live_alerts"]]
-            for alert in live_alerts:
-                if alert["message"] not in msgs:
-                    channel_cache["live_alerts"].append(alert)
+                set(live_channels + channel_cache.get("live_channels", []))
+            )
+            message_ids = [
+                alert["message"] for alert in channel_cache.get("live_alerts", [])
+            ]
+            channel_cache.setdefault("live_alerts", [])
+            channel_cache["live_alerts"].extend(
+                alert for alert in live_alerts if alert["message"] not in message_ids
+            )
 
-        # await write_channel_cache(channel_cache)
-        await self.bot.db.write_yt_channel_cache(video.user, channel_cache)
+        await self.bot.db.write_kick_channel_cache(stream.user, channel_cache)
 
     def on_cooldown(self, alert_cooldown: int) -> bool:
         if int(time()) - alert_cooldown < 1800 and not self.ignore_cooldowns:
             return True
         return False
 
-    def is_live(self, channel_cache: Union[ChannelCache, YoutubeChannelCache]) -> bool:
+    def is_live(self, channel_cache: Union[ChannelCache, YoutubeChannelCache, KickChannelCache]) -> bool:
         # To reduce the likelyhood of strange errors, clarify this.
         if channel_cache.get("is_live", False):
             return True
 
-    async def send_live_alerts_and_channels(self, item: Union[Stream, YoutubeVideo], embed: disnake.Embed, callback: Union[Callback, YoutubeCallback], channel_cache: Union[ChannelCache, YoutubeChannelCache]) -> tuple[list, list, list]:
+    @staticmethod
+    def get_platform_name(item) -> str:
+        if isinstance(item, YoutubeVideo):
+            return "YouTube"
+        if isinstance(item, KickStream):
+            return "Kick"
+        return "Twitch"
+
+    @staticmethod
+    def get_stream_url(item) -> str:
+        if isinstance(item, YoutubeVideo):
+            return f"https://youtube.com/watch?v={item.id}"
+        if isinstance(item, KickStream):
+            return f"https://kick.com/{item.user.slug}"
+        return f"https://twitch.tv/{item.user.username}"
+
+    @classmethod
+    def get_platform_log_tag(cls, item) -> str:
+        return f"[{cls.get_platform_name(item)}]"
+
+    async def send_live_alerts_and_channels(self, item: Union[Stream, YoutubeVideo, KickStream], embed: disnake.Embed, callback: Union[Callback, YoutubeCallback, KickCallback], channel_cache: Union[ChannelCache, YoutubeChannelCache, KickChannelCache]) -> tuple[list, list, list]:
         SelfOverride, DefaultRole, OverrideRole = self.get_overwrites()
-        on_cooldown = self.on_cooldown(channel_cache.get("alert_cooldown", 0))
+        # Cooldown reuse only applies when a stream first goes online. If the
+        # stream is already live, untriggered guilds may now pass their title
+        # filters and need a fresh alert.
+        on_cooldown = (
+            not channel_cache.get("is_live", False)
+            and self.on_cooldown(channel_cache.get("alert_cooldown", 0))
+        )
 
         live_channels = []
         live_alerts = []
@@ -309,19 +525,19 @@ class StreamStateManager(commands.Cog):
             if alert_info.get("title_match_phrase", None):
                 if alert_info.title_match_phrase not in item.title.lower():
                     self.bot.log.info(
-                        f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} {item.user.display_name} title phrase for {guild.name} didn't match, skipping alert")
+                        f"{self.get_platform_log_tag(item)} {item.user.display_name} title phrase for {guild.name} didn't match, skipping alert")
                     continue
-
-            user_escaped = item.user.display_name.replace('_', '\_')
+            if alert_info.get("title_match_phrase_neg", None):
+                if alert_info.title_match_phrase_neg.lower() in item.title.lower():
+                    self.bot.log.info(
+                        f"{self.get_platform_log_tag(item)} {item.user.display_name} negative title phrase for {guild.name} matched, skipping alert")
+                    continue
 
             if isinstance(item, YoutubeVideo):
-                if item.type == YoutubeVideoType.premiere and not alert_info.enable_premieres:
+                if item.type == YoutubeVideoType.premiere and not alert_info.get("enable_premieres", False):
                     continue
-                message = f"{user_escaped} is live on Youtube!"
-                link = f"https://youtube.com/watch?v={item.id}"
-            else:
-                message = f"{user_escaped} is live on Twitch!"
-                link = f"https://twitch.tv/{item.user.username}"
+            link = self.get_stream_url(item)
+            message = self.get_discord_live_message(item)
 
             # Format role mention
             if alert_info.role_id == "everyone":
@@ -355,7 +571,12 @@ class StreamStateManager(commands.Cog):
                             if callback.alert_roles[str(alert_channel.guild.id)].get("title_match_phrase", None):
                                 if callback.alert_roles[str(alert_channel.guild.id)].title_match_phrase not in item.title.lower():
                                     self.bot.log.info(
-                                        f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Didn't match title phrase for {guild.name}, skipping alert")
+                                        f"{self.get_platform_log_tag(item)} Didn't match title phrase for {guild.name}, skipping alert")
+                                    continue
+                            if callback.alert_roles[str(alert_channel.guild.id)].get("title_match_phrase_neg", None):
+                                if callback.alert_roles[str(alert_channel.guild.id)].title_match_phrase_neg.lower() in item.title.lower():
+                                    self.bot.log.info(
+                                        f"{self.get_platform_log_tag(item)} Matched negative title phrase for {guild.name}, skipping alert")
                                     continue
                             try:
                                 alert_message = await alert_channel.fetch_message(alert.get("message"))
@@ -363,8 +584,6 @@ class StreamStateManager(commands.Cog):
                                 pass
                             else:
                                 try:
-                                    user_escaped = item.user.display_name.replace(
-                                        '_', '\_')
                                     live_alert = await alert_message.edit(content=alert_info.get("custom_message", message)+role_mention, embed=embed)
                                     live_alerts.append(
                                         {"channel": live_alert.channel.id, "message": live_alert.id})
@@ -390,8 +609,11 @@ class StreamStateManager(commands.Cog):
                         channel = await guild.create_text_channel(f"🔴{item.user.display_name.lower()}", overwrites=NewChannelOverrides, position=0)
                         if channel:
                             user_escaped = item.user.display_name.replace(
-                                '_', '\_')
-                            await channel.send(f"{user_escaped} is live! {link}")
+                                '_', '\\_')
+                            await channel.send(self.isolate_ltr_text(
+                                f"{self.isolate_bidi_text(user_escaped)} "
+                                f"is live! {link}"
+                            ))
                             live_channels.append(channel.id)
                     except disnake.Forbidden:
                         self.bot.log.warning(
@@ -426,38 +648,50 @@ class StreamStateManager(commands.Cog):
                         if webhooks_info.get("title_match_phrase", None):
                             if webhooks_info["title_match_phrase"] not in item.title.lower():
                                 self.bot.log.info(
-                                    f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Title phrase for slack webhook {item.user.display_name} didn't match, skipping alert")
+                                    f"{self.get_platform_log_tag(item)} Title phrase for slack webhook {item.user.display_name} didn't match, skipping alert")
                                 continue
                         if webhook not in channel_cache.get("triggered_guilds", []):
                                 if webhook.startswith("https://hooks.slack.com"):
-                                    if isinstance(item, YoutubeVideo):
-                                        message = f"{item.user.display_name} is live on Youtube!\n{item.title}\nhttps://youtube.com/watch?v={item.id}"
-                                    else:
-                                        message = f"{item.user.display_name} is live on Twitch!\n{item.title}\nhttps://twitch.tv/{item.user.username}"
+                                    message = self.get_slack_live_message(item)
+                                    payload = {
+                                        # Top-level text preserves Slack's
+                                        # clickable inline-code URL handling.
+                                        "text": message,
+                                        "unfurl_links": False,
+                                        "unfurl_media": False,
+                                    }
                                     try:
-                                        r = await self.bot.aSession.post(webhook, json={"text": message}, headers={"Content-type": "application/json"})
+                                        r = await self.bot.aSession.post(
+                                            webhook,
+                                            json=payload,
+                                            headers={
+                                                "Content-type":
+                                                "application/json"
+                                            },
+                                        )
                                         rb = (await r.read()).decode()
                                         if r.status == 200 and rb == 'ok':
-                                            self.bot.log.info(f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Sent slack online webhook for {item.user.display_name}")
+                                            self.bot.log.info(f"{self.get_platform_log_tag(item)} Sent slack online webhook for {item.user.display_name}")
                                             triggered_guilds.append(webhook)
                                         else:
-                                            self.bot.log.error(f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Error sending slack online webhook for {item.user.display_name}: {rb}")
+                                            self.bot.log.error(f"{self.get_platform_log_tag(item)} Error sending slack online webhook for {item.user.display_name}: {rb}")
                                     except client_exceptions.ClientError as e:
-                                        self.bot.log.error(f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Error sending slack online webhook for {item.user.display_name}: {str(e)}")
+                                        self.bot.log.error(f"{self.get_platform_log_tag(item)} Error sending slack online webhook for {item.user.display_name}: {str(e)}")
                                 elif webhook.startswith("https://discord.com/api/webhooks"):
-                                    user_escaped = item.user.display_name.replace('_', '\_')
-                                    if isinstance(item, YoutubeVideo):
-                                        message = f"{user_escaped} is live on Youtube!\n{item.title}\nhttps://youtube.com/watch?v={item.id}"
-                                    else:
-                                        message = f"{user_escaped} is live on Twitch!\n{item.title}\nhttps://twitch.tv/{item.user.username}"
+                                    url = self.get_stream_url(item)
+                                    message = (
+                                        f"{self.get_discord_live_message(item)}\n"
+                                        f"{self.isolate_bidi_text(item.title)}\n"
+                                        f"{self.isolate_ltr_text(url)}"
+                                    )
                                     hook = disnake.Webhook.from_url(webhook, session=self.bot.aSession)
                                     try:
                                         await hook.send(message)
                                         triggered_guilds.append(webhook)
                                     except (disnake.errors.NotFound, disnake.errors.Forbidden, disnake.errors.HTTPException) as e:
-                                        self.bot.log.error(f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Error sending discord online webhook for {item.user.display_name}: {str(e)}")
+                                        self.bot.log.error(f"{self.get_platform_log_tag(item)} Error sending discord online webhook for {item.user.display_name}: {str(e)}")
                                     else:
-                                        self.bot.log.info(f"{'[Youtube]' if isinstance(item, YoutubeVideo) else '[Twitch]'} Sent discord online webhook for {item.user.display_name}")
+                                        self.bot.log.info(f"{self.get_platform_log_tag(item)} Sent discord online webhook for {item.user.display_name}")
 
             except FileNotFoundError:
                 pass
@@ -467,19 +701,62 @@ class StreamStateManager(commands.Cog):
 
         return live_channels, live_alerts, triggered_guilds
 
-    async def update_youtube_title(self, video: YoutubeVideo, channel_cache: YoutubeChannelCache):
-        if video.id == channel_cache.video_id:
-            title_cache = await self.bot.db.get_yt_title_cache(video.channel)
-            # Only the title can be updated in an embed.
-            if title_cache.title != video.title:
-                title_cache.title = video.title
-                await self.bot.db.write_yt_title_cache(video.channel, title_cache)
-                await self.bot.ratelimit_request(video.user)
-                video.user = await self.bot.yapi.get_user(video.user)
-                embed = self.get_stream_embed(video)
-                await self.update_alert_messages(channel_cache, embed)
+    @staticmethod
+    def isolate_bidi_text(text: str) -> str:
+        return (
+            f"{FIRST_STRONG_ISOLATE}{text}"
+            f"{POP_DIRECTIONAL_ISOLATE}"
+        )
 
-    async def update_alert_messages(self, channel_cache: Union[ChannelCache, YoutubeChannelCache], embed: disnake.Embed):
+    @staticmethod
+    def isolate_ltr_text(text: str) -> str:
+        return f"{LTR_ISOLATE}{text}{POP_DIRECTIONAL_ISOLATE}"
+
+    @staticmethod
+    def get_discord_live_message(item: Union[Stream, YoutubeVideo, KickStream]) -> str:
+        display_name = item.user.display_name.replace('_', '\\_')
+        display_name = StreamStateManager.isolate_bidi_text(display_name)
+        platform = StreamStateManager.get_platform_name(item)
+        return StreamStateManager.isolate_ltr_text(
+            f"{display_name} is live on {platform}!"
+        )
+
+    @staticmethod
+    def get_slack_live_message(item: Union[Stream, YoutubeVideo, KickStream]) -> str:
+        if isinstance(item, YoutubeVideo):
+            platform = "YouTube"
+            platform_emoji = ":youtube:"
+            url = f"https://youtu.be/{item.id}"
+        elif isinstance(item, KickStream):
+            platform = "Kick"
+            platform_emoji = ":large_green_circle:"
+            url = f"https://kick.com/{item.user.slug}"
+        else:
+            platform = "Twitch"
+            platform_emoji = ":twitch:"
+            url = f"https://twitch.tv/{item.user.username}"
+
+        display_name = StreamStateManager.isolate_bidi_text(
+            item.user.display_name
+        )
+        title = StreamStateManager.isolate_bidi_text(item.title)
+        return (
+            f"{LEFT_TO_RIGHT_MARK}:li::ve: *{display_name}* "
+            f"is live on {platform}! {platform_emoji} `{url}`"
+            + f"\n{title}"
+        )
+
+    async def update_youtube_title(self, video: YoutubeVideo, stream_cache: dict):
+        # Titles and alert messages are tracked per video because a channel may
+        # have several simultaneous broadcasts.
+        if stream_cache.get("title") != video.title:
+            stream_cache["title"] = video.title
+            await self.bot.ratelimit_request(video.user)
+            video.user = await self.bot.yapi.get_user(video.user)
+            embed = self.get_stream_embed(video)
+            await self.update_alert_messages(stream_cache, embed)
+
+    async def update_alert_messages(self, channel_cache: Union[ChannelCache, YoutubeChannelCache, KickChannelCache], embed: disnake.Embed):
         for m in channel_cache.get("live_alerts", []):
             if channel := self.bot.get_channel(m.get("channel", None)):
                 try:
@@ -504,15 +781,26 @@ class StreamStateManager(commands.Cog):
         OverrideRole.view_channel = True
         return SelfOverride, DefaultRole, OverrideRole
 
-    def is_catchup(self, user: Union[User, YoutubeUser]) -> str:
+    def is_catchup(self, user: Union[User, YoutubeUser, KickUser, KickStream]) -> str:
         return ' [Catchup]' if user.origin == AlertOrigin.catchup else ''
 
-    async def set_channels_offline(self, callback: Union[Callback, YoutubeCallback], channel_cache: Union[ChannelCache, YoutubeChannelCache]):
+    async def set_channels_offline(
+        self,
+        callback: Union[Callback, YoutubeCallback, KickCallback],
+        channel_cache: Union[ChannelCache, YoutubeChannelCache, KickChannelCache],
+        active_channel_ids: set[int] = None,
+    ):
         """Iterate through all live channels, if applicable, either deleting them or renaming them to stream-offline depending on mode"""
+        active_channel_ids = active_channel_ids or set()
         for channel_id in channel_cache.get("live_channels", []):
+            if channel_id in active_channel_ids:
+                continue
             if channel := self.bot.get_channel(channel_id):
                 try:
-                    match callback.alert_roles[str(channel.guild.id)].mode:
+                    alert_info = callback.alert_roles.get(str(channel.guild.id))
+                    if alert_info is None:
+                        continue
+                    match alert_info.mode:
                         case 0:
                             await channel.delete()
                         case 2:
@@ -540,7 +828,9 @@ class StreamStateManager(commands.Cog):
                     continue
                 embed = message.embeds[0]
                 # Replace the applicable strings with past tense phrasing
-                embed.set_author(name=f"{streamer.display_name} is now offline",
+                embed.set_author(name=self.isolate_ltr_text(
+                    f"{self.isolate_bidi_text(streamer.display_name)} "
+                    "is now offline"),
                                  url=embed.author.url, icon_url=embed.author.icon_url)
                 embed.url = vod.url if vod else embed.url
                 # embed.set_author(name=embed.author.name.replace("is now live on Twitch!", "was live on Twitch!"), url=embed.author.url)
@@ -588,7 +878,10 @@ class StreamStateManager(commands.Cog):
                         detailed_length = ""
                     embed.description = f"{past_games}{detailed_length}"
                     try:
-                        await message.edit(content=f"{streamer.display_name} is now offline", embed=embed)
+                        await message.edit(content=self.isolate_ltr_text(
+                            f"{self.isolate_bidi_text(streamer.display_name)} "
+                            "is now offline"
+                        ), embed=embed)
                     except disnake.Forbidden:
                         continue
 
@@ -633,9 +926,16 @@ class StreamStateManager(commands.Cog):
         # except YAMLError:
         #     self.bot.log.error("Error parsing config/callbacks.yml, ignoring.")
 
-    async def set_youtube_alerts_offline(self, channel: YoutubeUser, callback: Callback, channel_cache: YoutubeChannelCache):
+    async def set_youtube_alerts_offline(self, channel: YoutubeUser, callback: YoutubeCallback, channel_cache: YoutubeChannelCache):
         """Just like channels, iterate through the sent live alerts, and make them past tense."""
-        for alert_ids in channel_cache.get("live_alerts", []):
+        live_alerts = channel_cache.get("live_alerts", [])
+        if not live_alerts:
+            return
+        video_end_time = await self.bot.yapi.has_video_ended(
+            channel_cache.get("video_id")
+        )
+        end_time = parser.parse(video_end_time) if video_end_time else utcnow()
+        for alert_ids in live_alerts:
             if c := self.bot.get_channel(alert_ids["channel"]):
                 try:  # Try to get the live alerts message, skipping if not found
                     message = await c.fetch_message(alert_ids["message"])
@@ -646,10 +946,10 @@ class StreamStateManager(commands.Cog):
                     continue
                 embed = message.embeds[0]
                 # Replace the applicable strings with past tense phrasing
-                embed.set_author(name=f"{channel.display_name} is now offline",
+                embed.set_author(name=self.isolate_ltr_text(
+                    f"{self.isolate_bidi_text(channel.display_name)} "
+                    "is now offline"),
                                  url=embed.author.url, icon_url=embed.author.icon_url)
-                video_end_time = await self.bot.yapi.has_video_ended(channel_cache.video_id)
-                end_time = parser.parse(video_end_time) if video_end_time else utcnow()
                 if callback["alert_roles"].get(str(c.guild.id), {}).get("show_cest_time", False):
                     cest_tz = tz.gettz("CET")
                     start_time_cest = embed.timestamp.astimezone(
@@ -661,7 +961,10 @@ class StreamStateManager(commands.Cog):
                     detailed_length = ""
                 embed.description = f"Was streaming for {'~' if not video_end_time else ''}{human_timedelta(end_time, source=embed.timestamp, accuracy=2)}{detailed_length}"
                 try:
-                    await message.edit(content=f"{channel.display_name} is now offline", embed=embed)
+                    await message.edit(content=self.isolate_ltr_text(
+                        f"{self.isolate_bidi_text(channel.display_name)} "
+                        "is now offline"
+                    ), embed=embed)
                 except disnake.Forbidden:  # In case something weird happens
                     continue
 
@@ -699,30 +1002,146 @@ class StreamStateManager(commands.Cog):
         # except YAMLError:
         #     self.bot.log.error("Error parsing config/callbacks.yml, ignoring.")
 
-    def get_stream_embed(self, item: Union[Stream, YoutubeVideo], **kwargs) -> disnake.Embed:
+    async def set_kick_alerts_offline(
+        self,
+        channel: Union[KickUser, PartialKickUser],
+        callback: KickCallback,
+        channel_cache: KickChannelCache,
+    ):
+        end_time = channel.ended_at or utcnow()
+        for alert_ids in channel_cache.get("live_alerts", []):
+            discord_channel = self.bot.get_channel(alert_ids["channel"])
+            if discord_channel is None:
+                continue
+            try:
+                message = await discord_channel.fetch_message(alert_ids["message"])
+            except (disnake.NotFound, disnake.Forbidden):
+                continue
+            if not message.embeds:
+                continue
+
+            embed = message.embeds[0]
+            embed.set_author(
+                name=self.isolate_ltr_text(
+                    f"{self.isolate_bidi_text(channel.display_name)} "
+                    "is now offline"
+                ),
+                url=embed.author.url,
+                icon_url=embed.author.icon_url,
+            )
+
+            games = channel_cache.get("games", {})
+            if games:
+                current_game = channel_cache.get("game")
+                if current_game in games:
+                    games[current_game] += max(
+                        0, int(end_time.timestamp()) - channel_cache.get("last_update", int(end_time.timestamp()))
+                    )
+                if len(games) == 1:
+                    game_name = next(iter(games))
+                    description = (
+                        f"Was streaming {self.isolate_bidi_text(game_name)} for "
+                        f"{human_timedelta(end_time, source=embed.timestamp, accuracy=2)}"
+                    )
+                else:
+                    recent_games = list(games.items())[-5:]
+                    game_lines = [
+                        f"{self.isolate_bidi_text(game_name)} for "
+                        f"~{human_timedelta(embed.timestamp + timedelta(seconds=seconds), source=embed.timestamp, accuracy=2)}"
+                        for game_name, seconds in recent_games
+                        if seconds > 0
+                    ]
+                    description = "Was streaming:\n" + ",\n".join(game_lines)
+            else:
+                description = (
+                    "Was streaming for "
+                    f"~{human_timedelta(end_time, source=embed.timestamp, accuracy=2)}"
+                )
+
+            if callback.alert_roles.get(str(discord_channel.guild.id), {}).get(
+                "show_cest_time", False
+            ):
+                cest_tz = tz.gettz("CET")
+                description += (
+                    "\n"
+                    f"{embed.timestamp.astimezone(cest_tz).strftime('%H:%M')} - "
+                    f"{end_time.astimezone(cest_tz).strftime('%H:%M %Z')}"
+                )
+            embed.description = self.isolate_ltr_text(description)
+            try:
+                await message.edit(
+                    content=self.isolate_ltr_text(
+                        f"{self.isolate_bidi_text(channel.display_name)} "
+                        "is now offline"
+                    ),
+                    embed=embed,
+                )
+            except disnake.Forbidden:
+                continue
+
+    def get_stream_embed(self, item: Union[Stream, YoutubeVideo, KickStream], **kwargs) -> disnake.Embed:
         if isinstance(item, Stream):
             embed = disnake.Embed(
-                title=item.title, url=f"https://twitch.tv/{item.user.name}",
-                description=f"Streaming {item.game}\n[Watch Stream](https://twitch.tv/{item.user.name})",
+                title=self.isolate_bidi_text(item.title),
+                url=f"https://twitch.tv/{item.user.name}",
+                description=self.isolate_ltr_text(
+                    f"Streaming {self.isolate_bidi_text(item.game)}\n"
+                    f"[Watch Stream](https://twitch.tv/{item.user.name})"
+                ),
                 colour=TWITCH_PURPLE, timestamp=item.started_at)
-            embed.set_author(name=f"{item.user.display_name} is now live on Twitch!",
+            embed.set_author(name=self.isolate_ltr_text(
+                f"{self.isolate_bidi_text(item.user.display_name)} "
+                "is now live on Twitch!"),
                              url=f"https://twitch.tv/{item.user.name}", icon_url=item.user.avatar)
 
         elif isinstance(item, TitleEvent):
             embed = disnake.Embed(
-                title=item.title, url=f"https://twitch.tv/{item.broadcaster.username}",
-                description=f"Streaming {item.game}\n[Watch Stream](https://twitch.tv/{item.broadcaster.name})",
+                title=self.isolate_bidi_text(item.title),
+                url=f"https://twitch.tv/{item.broadcaster.username}",
+                description=self.isolate_ltr_text(
+                    f"Streaming {self.isolate_bidi_text(item.game)}\n"
+                    f"[Watch Stream](https://twitch.tv/"
+                    f"{item.broadcaster.name})"
+                ),
                 colour=TWITCH_PURPLE, timestamp=kwargs["stream"].started_at)
-            embed.set_author(name=f"{item.broadcaster.display_name} is now live on Twitch!",
+            embed.set_author(name=self.isolate_ltr_text(
+                f"{self.isolate_bidi_text(item.broadcaster.display_name)} "
+                "is now live on Twitch!"),
                              url=f"https://twitch.tv/{item.broadcaster.username}", icon_url=kwargs["stream"].user.avatar)
 
         elif isinstance(item, YoutubeVideo):
             embed = disnake.Embed(
-                title=item.title, url=f"https://youtube.com/watch?v={item.id}",
-                description=f"[Watch Stream](https://youtube.com/watch?v={item.id})",
+                title=self.isolate_bidi_text(item.title),
+                url=f"https://youtube.com/watch?v={item.id}",
+                description=self.isolate_ltr_text(
+                    f"[Watch Stream](https://youtube.com/watch?v={item.id})"
+                ),
                 colour=YOUTUBE_RED, timestamp=item.started_at)
-            embed.set_author(name=f"{item.user.display_name} is now live on Youtube!",
+            embed.set_author(name=self.isolate_ltr_text(
+                f"{self.isolate_bidi_text(item.user.display_name)} "
+                "is now live on YouTube!"),
                              url=f"https://youtube.com/watch?v={item.id}", icon_url=item.user.avatar_url)
+
+        elif isinstance(item, KickStream):
+            url = f"https://kick.com/{item.user.slug}"
+            embed = disnake.Embed(
+                title=self.isolate_bidi_text(item.title),
+                url=url,
+                description=self.isolate_ltr_text(
+                    f"Streaming {self.isolate_bidi_text(item.game)}\n"
+                    f"[Watch Stream]({url})"
+                ),
+                colour=KICK_GREEN,
+                timestamp=item.started_at,
+            )
+            embed.set_author(
+                name=self.isolate_ltr_text(
+                    f"{self.isolate_bidi_text(item.user.display_name)} "
+                    "is now live on Kick!"
+                ),
+                url=url,
+                icon_url=item.user.avatar_url,
+            )
 
         embed.set_footer(text=self.footer_msg)
         return embed
@@ -731,6 +1150,13 @@ class StreamStateManager(commands.Cog):
         await self.bot.ratelimit_request(event.broadcaster)
         # channel_cache = await get_channel_cache()
         channel_cache = await self.bot.db.get_channel_cache(stream.user)
+        # EventSub is the source of truth for this update. Helix can briefly
+        # return the previous title immediately after the event arrives.
+        stream.title = event.title
+        stream.stream_title = event.title
+        stream.game = event.game
+        stream.game_name = event.game
+        stream.game_id = event.game_id
         stream.user = await self.bot.tapi.get_user(user=stream.user)
         embed = self.get_stream_embed(event, stream=stream)
         await self.update_alert_messages(channel_cache, embed)
@@ -747,6 +1173,10 @@ class StreamStateManager(commands.Cog):
             channel_cache.last_update = int(time())
             await self.bot.db.write_channel_cache(stream.user, channel_cache)
 
+        # Re-evaluate guilds that were skipped by their configured title
+        # filters when the stream originally went live.
+        await self.on_streamer_online(stream)
+
     async def viewer_count_milestones(self, stream: Stream, callback: Callback, channel_cache: ChannelCache):
         # Check if view count is higher than minimum and if it exceeds a previous announcement + interval amount
         if stream.view_count >= self.bot.viewer_milestones_minimum and stream.view_count >= channel_cache.get("viewer_milestone", 0)+self.bot.viewer_milestones_interval:
@@ -760,11 +1190,22 @@ class StreamStateManager(commands.Cog):
             # Create embed message
             stream.user = await self.bot.tapi.get_user(user=stream.user)
             view_embed = disnake.Embed(
-                title=f"{stream.user.display_name} just passed {channel_cache.get('viewer_milestone', 0):,} viewers!", url=f"https://twitch.tv/{stream.user.name}",
-                description=f"Streaming {stream.game} for {human_timedelta(stream.started_at, suffix=False, accuracy=2)}\n[Watch Stream](https://twitch.tv/{stream.user.name})",
+                title=self.isolate_ltr_text(
+                    f"{self.isolate_bidi_text(stream.user.display_name)} "
+                    f"just passed "
+                    f"{channel_cache.get('viewer_milestone', 0):,} viewers!"
+                ),
+                url=f"https://twitch.tv/{stream.user.name}",
+                description=self.isolate_ltr_text(
+                    f"Streaming {self.isolate_bidi_text(stream.game)} for "
+                    f"{human_timedelta(stream.started_at, suffix=False, accuracy=2)}\n"
+                    f"[Watch Stream](https://twitch.tv/{stream.user.name})"
+                ),
                 colour=TWITCH_PURPLE, timestamp=utcnow())
             view_embed.set_author(
-                name=stream.title, url=f"https://twitch.tv/{stream.user.name}", icon_url=stream.user.avatar)
+                name=self.isolate_bidi_text(stream.title),
+                url=f"https://twitch.tv/{stream.user.name}",
+                icon_url=stream.user.avatar)
             # This got stuck when combined. Not sure why
             view_embed.set_footer(text=self.footer_msg)
 
@@ -777,6 +1218,11 @@ class StreamStateManager(commands.Cog):
                     if alert_info.title_match_phrase not in stream.title.lower():
                         self.bot.log.info(
                             f"[Twitch] {stream.user.display_name} title phrase for {guild.name} didn't match, skipping alert")
+                        continue
+                if alert_info.get("title_match_phrase_neg", None):
+                    if alert_info.title_match_phrase_neg.lower() in stream.title.lower():
+                        self.bot.log.info(
+                            f"[Twitch] {stream.user.display_name} negative title phrase for {guild.name} matched, skipping alert")
                         continue
 
                 # Format role mention
@@ -792,8 +1238,13 @@ class StreamStateManager(commands.Cog):
                     try:
                         # live_alert = await alert_channel.send(f"{stream.user.display_name} is live on Twitch!{role_mention}", embed=embed)
                         user_escaped = stream.user.display_name.replace(
-                            '_', '\_')
-                        await alert_channel.send(f"{user_escaped} just passed {channel_cache.get('viewer_milestone', 0):,} viewers!{role_mention}", embed=view_embed)
+                            '_', '\\_')
+                        await alert_channel.send(self.isolate_ltr_text(
+                            f"{self.isolate_bidi_text(user_escaped)} "
+                            f"just passed "
+                            f"{channel_cache.get('viewer_milestone', 0):,} "
+                            f"viewers!{role_mention}"
+                        ), embed=view_embed)
                     except disnake.Forbidden:
                         pass
                     except disnake.HTTPException:
