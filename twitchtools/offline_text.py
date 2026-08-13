@@ -1,4 +1,5 @@
 from datetime import timedelta
+from time import time
 from typing import TYPE_CHECKING, Optional, Union
 
 from disnake import Embed, Message
@@ -114,6 +115,36 @@ def create_twitch_stream_offline_description(bot: 'TwitchCallBackBot', vod: Opti
         final_embed_description.append(stream_length)
         final_embed_description.append(stream_ended_at)
         return '\n'.join(final_embed_description)
+
+def create_twitch_stream_offline_description_legacy(bot: 'TwitchCallBackBot', vod: Optional[Video], split_description: list[str], channel_cache: ChannelCache, embed: Embed, message: Message) -> str:
+    extracted_game = split_description[1].split('\n')[0]
+    if vod:  # Embed timestamp is the stream start time.
+        start_time = vod.created_at
+        end_time = vod.created_at + timedelta(seconds=vod.duration)
+    else:
+        start_time = embed.timestamp or message.edited_at or message.created_at
+        end_time = utcnow()
+
+    # List the last 5 games played in the embed
+    if games := channel_cache.get("games", None): 
+        if len(games) == 1:
+            return f"Was streaming {extracted_game} for {human_timedelta(end_time, source=start_time, accuracy=2)}"
+        else:
+            sliced_games = {key: games[key] for key in list(games.keys())[:5]}
+            sliced_games[list(sliced_games.keys())[-1]] += int(time()) - channel_cache.last_game_update
+            past_games_list = []
+            for game_name, length in sliced_games.items():
+                if length == 0:
+                    continue
+                past_games_list.append(
+                    f"{game_name} for ~{human_timedelta(start_time+timedelta(seconds=length), source=start_time, accuracy=2)}")
+            extra = " (5 most recent)" if len(games) > 5 else ""
+            return f"Was streaming{extra}:" + "\n" + ',\n'.join(past_games_list)
+    else:
+        # Fallback
+        bot.log.warning(
+            "Using fallback game extraction")
+        return f"Was streaming {extracted_game} for ~{human_timedelta(end_time, source=start_time, accuracy=2)}"
 
 
 class GameUpdateEvent:

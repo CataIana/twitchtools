@@ -9,7 +9,8 @@ from disnake.utils import utcnow
 from twitchtools import (AlertOrigin, PartialUser, PartialYoutubeUser, Stream,
                          TitleEvent, User, YoutubeUser, YoutubeVideo,
                          YoutubeVideoType, human_timedelta, Callback,
-                         YoutubeCallback, create_twitch_stream_offline_description)
+                         YoutubeCallback, create_twitch_stream_offline_description,
+                         create_twitch_stream_offline_description_legacy)
 from twitchtools.enums import ChannelCache, YoutubeChannelCache
 
 if TYPE_CHECKING:
@@ -431,7 +432,10 @@ class StreamStateManager(commands.Cog):
                 embed.url = vod.url if vod else embed.url
                 split_description = embed.description.split('Streaming ', 1) if embed.description else ['']
                 if len(split_description) > 1:
-                    create_twitch_stream_offline_description(self.bot, vod, split_description, channel_cache, embed, message)
+                    embed.description = create_twitch_stream_offline_description(self.bot, vod, split_description, channel_cache, embed, message)
+                    # This is the old offline code. Implement an option so people can switch back, if desired,
+                    # as it can be cleaner, especially if previous titles are unnecessary
+                    # embed.description = create_twitch_stream_offline_description_legacy(self.bot, vod, split_description, channel_cache, embed, message)
                     try:
                         await message.edit(content=f"{streamer.display_name} is now offline", embed=embed)
                     except disnake.Forbidden:
