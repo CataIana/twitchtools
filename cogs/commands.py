@@ -1161,7 +1161,7 @@ class CommandsCog(commands.Cog):
         embed.add_field(name="Account Created",
                         value=f"{DiscordTimezone(user.created_at.timestamp(), TimestampOptions.long_date_short_time)} ({human_timedelta(user.created_at, accuracy=3)})", inline=False)
         embed.add_field(name="Bio", value=user.description, inline=False)
-        embed.add_field(name="Follow Count", value=follow_count)
+        embed.add_field(name="Follow Count", value=follow_count or "Failed to fetch")
         if user.view_count != 0:
             embed.add_field(name="View Count", value=user.view_count)
         embed.add_field(name="Broadcaster Type",

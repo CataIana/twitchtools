@@ -104,9 +104,9 @@ class http_twitch:
     
     async def get_user_follow_count(self, user: Optional[PartialUser] = None, user_id: Optional[int] = None) -> Optional[str]:
         if user is not None:
-            r = await self._request(f"{self.base}/users/follows?to_id={user.id}")
+            r = await self._request(f"{self.base}/channels/followers?broadcaster_id={user.id}")
         elif user_id is not None:
-            r = await self._request(f"{self.base}/users/follows?to_id={user_id}")
+            r = await self._request(f"{self.base}/channels/followers?broadcaster_id={user_id}")
         else:
             raise BadRequest
         j: dict = await r.json()
